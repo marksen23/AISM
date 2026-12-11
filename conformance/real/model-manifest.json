@@ -1,0 +1,26 @@
+{
+  "$comment": "Upstream-published SHA-256 hashes for the GGUF files the real-services stack serves. Source of truth is Hugging Face's LFS metadata; conformance/real/test_real_services.py (AISM-K3-06) recomputes the hashes of the mounted files and compares. Update only together with the file name/size. Resolved 2026-12-11 via https://huggingface.co/api/models/<repo>?blobs=true",
+  "generated_at": "2026-12-11",
+  "served_model_id": "qwen2.5-0.5b-instruct",
+  "embedding_model_id": "nomic-embed-text-v1.5",
+  "files": [
+    {
+      "name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "role": "chat (S6 inference)",
+      "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+      "source": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "size": 491400032,
+      "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "nomic-embed-text-v1.5.Q8_0.gguf",
+      "role": "embeddings (S4 retrieval)",
+      "repo": "nomic-ai/nomic-embed-text-v1.5-GGUF",
+      "source": "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q8_0.gguf",
+      "size": 146146432,
+      "sha256": "3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7",
+      "license": "Apache-2.0"
+    }
+  ]
+}
