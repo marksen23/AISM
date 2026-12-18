@@ -1,0 +1,20 @@
+# Line endings: the repository is developed on Linux (CI) and on Windows (Docker Desktop).
+# Shell scripts and container-mounted Python files must keep LF, otherwise they fail inside
+# containers with "set: Illegal option" / "\r: not found". Windows checkouts may still use CRLF
+# for documentation, but never for anything executed in a container.
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.json  text eol=lf
+*.in    text eol=lf
+Dockerfile* text eol=lf
+*.service text eol=lf
+*.nft   text eol=lf
+
+# Binary artefacts are never normalised.
+*.png   binary
+*.pdf   binary
+*.gguf  binary
