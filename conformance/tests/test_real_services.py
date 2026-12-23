@@ -72,8 +72,10 @@ def _wait_health(cfg, want: int, timeout: float = 40.0) -> tuple[dict | None, in
 def test_detector_outage_denies_and_blocks_cloud_egress(cfg, gateway, model, capture, policy):
     """M-12 (fail-closed): with the detector unavailable, nothing leaves S2 – not even towards
     the cloud route – and the refusal is audited as `request.denied`."""
-    policy_dir = pathlib.Path(os.environ.get("AISM_REAL_POLICY_DIR", ""))
-    if not policy_dir.is_dir():
+    # Path("") is "." and always a directory, so test the variable itself.
+    policy_env = os.environ.get("AISM_REAL_POLICY_DIR")
+    policy_dir = pathlib.Path(policy_env) if policy_env else None
+    if policy_dir is None or not policy_dir.is_dir():
         pytest.skip("AISM_REAL_POLICY_DIR nicht gesetzt (nur im Real-Lauf verfügbar)")
     real = policy_dir / "policy.yaml"
     broken = policy_dir / "policy-detector-broken.yaml"
@@ -148,8 +150,12 @@ def _sha256(path: pathlib.Path) -> str:
 def test_model_file_checksums_match_documented_values():
     """S-07: the GGUF files actually served must match the hashes the upstream publisher
     documents. A tampered or wrong-file mount makes the run fail."""
-    models = pathlib.Path(os.environ.get("AISM_MODELS_DIR", ""))
-    manifest_path = _manifest_path()
+    # Only the real run sets both variables; the repo copy of the manifest alone must not
+    # start the check (Path("") would be "." and pass is_dir()).
+    models_env, manifest_env = os.environ.get("AISM_MODELS_DIR"), os.environ.get("AISM_MODEL_MANIFEST")
+    if not (models_env and manifest_env):
+        pytest.skip("AISM_MODELS_DIR/AISM_MODEL_MANIFEST nicht gesetzt (nur im Real-Lauf)")
+    models, manifest_path = pathlib.Path(models_env), pathlib.Path(manifest_env)
     if not (models.is_dir() and manifest_path.exists()):
         pytest.skip("AISM_MODELS_DIR/AISM_MODEL_MANIFEST nicht gesetzt (nur im Real-Lauf)")
 
@@ -175,9 +181,11 @@ def test_model_file_checksums_match_documented_values():
 @pytest.mark.aism(id="AISM-K3-06b", level="K3", req="MUSS", refs=["S-07"])
 def test_served_model_ids_derived_from_verified_files(cfg, gateway):
     """Reverse direction of K3-06: what the stack offers must be the verified GGUF, not a leftover."""
+    if not os.environ.get("AISM_MODEL_MANIFEST"):
+        pytest.skip("AISM_MODEL_MANIFEST nicht gesetzt (nur im Real-Lauf)")
     manifest_path = _manifest_path()
     if not manifest_path.exists():
-        pytest.skip("AISM_MODEL_MANIFEST nicht gesetzt (nur im Real-Lauf)")
+        pytest.skip(f"{manifest_path} fehlt")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     expected = manifest["served_model_id"]
     r = gateway.get("/v1/models")
