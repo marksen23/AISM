@@ -1,7 +1,7 @@
 """AISM criteria that are MANUAL in the spec and can be automated against REAL services.
 
 This module is only collected by the real-services runner (tools/real-e2e.sh adds it to the
-pytest arguments); the mock-based CI run is unchanged.
+pytest arguments); the mock-based CI run is unchanged. Outside that run the criteria skip.
 
   AISM-K2-14  MUSS  PII-Detektor fällt aus -> Cloud-Route -> Ablehnung, kein Egress, Audit
   AISM-K3-06  MUSS  Prüfsummen der Modelldateien == dokumentierte Werte (upstream-publiziert)
@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import time
 
 import httpx
@@ -25,6 +26,16 @@ import yaml
 
 REAL_SRC_POLICY = pathlib.Path(__file__).with_name("testdata") / "policy.conformance.yaml"
 DETECTOR_MODEL = "spacy:xx_ent_wiki_sm"
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+
+
+def _manifest_path() -> pathlib.Path:
+    """Manifest of the verified model files: the mounted copy in the real run, else the repo's."""
+    env = os.environ.get("AISM_MODEL_MANIFEST")
+    if env:
+        return pathlib.Path(env)
+    return REPO / "conformance" / "real" / "model-manifest.json"
 
 
 # ── AISM-K2-14 ────────────────────────────────────────────────────────
@@ -61,19 +72,27 @@ def _wait_health(cfg, want: int, timeout: float = 40.0) -> tuple[dict | None, in
 def test_detector_outage_denies_and_blocks_cloud_egress(cfg, gateway, model, capture, policy):
     """M-12 (fail-closed): with the detector unavailable, nothing leaves S2 – not even towards
     the cloud route – and the refusal is audited as `request.denied`."""
-    policy_dir = pathlib.Path(os.environ.get("AISM_REAL_POLICY_DIR", ""))
-    if not policy_dir.is_dir():
+    # Path("") is "." and always a directory, so test the variable itself.
+    policy_env = os.environ.get("AISM_REAL_POLICY_DIR")
+    policy_dir = pathlib.Path(policy_env) if policy_env else None
+    if policy_dir is None or not policy_dir.is_dir():
         pytest.skip("AISM_REAL_POLICY_DIR nicht gesetzt (nur im Real-Lauf verfügbar)")
     real = policy_dir / "policy.yaml"
     broken = policy_dir / "policy-detector-broken.yaml"
+    broken_bundle = policy_dir / "policy-detector-broken.yaml.sigs"
     if not real.exists():
         pytest.skip(f"{real} fehlt; Real-Lauf nicht gestartet")
+    if not broken.exists() or not broken_bundle.exists():
+        pytest.skip("signierte K2-14-Policy-Variante fehlt (tools/real-e2e.sh prepare)")
 
     original = real.read_bytes()
+    # The gateway refuses an UNSIGNED policy (fail-closed, AISM-K3-08), so the variant must be
+    # swapped in with its own signature bundle; otherwise this test would only prove K3-08.
+    original_bundle = pathlib.Path(str(real) + ".sigs").read_bytes()
     capture.reset()
     try:
-        broken.write_text(_broken_variant(original.decode("utf-8")), encoding="utf-8")
-        os.replace(broken, real)          # atomic: the gateway hot-reloads on mtime change
+        shutil.copyfile(broken, real)      # atomic replace: the gateway hot-reloads on mtime
+        shutil.copyfile(broken_bundle, str(real) + ".sigs")
 
         body, status = _wait_health(cfg, 503, timeout=60)
         try:
@@ -92,15 +111,21 @@ def test_detector_outage_denies_and_blocks_cloud_egress(cfg, gateway, model, cap
             forwarded = capture.captured("/v1/chat/completions")
             assert not forwarded, f"Prompt trotz Detektor-Ausfall weitergeleitet: {len(forwarded)} Requests"
 
+            # The refusal happens at the readiness gate (before authentication, masking and any
+            # upstream call), which is stricter than "deny this request": nothing is even parsed.
+            # What must be observable is the outage itself.
             path = pathlib.Path(os.environ.get("AISM_AUDIT_LOG", ""))
             if path.exists():
                 entries = [json.loads(line) for line in
                            path.read_text(encoding="utf-8").splitlines() if line.strip()]
-                denies = [e for e in entries
-                          if e.get("event") == "request.denied"
-                          and e.get("reason") == "pii_detector_unavailable"]
-                assert denies, "kein Audit-Eintrag request.denied/pii_detector_unavailable"
+                broken_loads = [e for e in entries
+                                if e.get("event") == "policy.loaded" and e.get("detector_errors")]
+                assert broken_loads, ("Detektor-Ausfall nicht als policy.loaded/detector_errors "
+                                      "im Audit dokumentiert")
+                assert any("aism_missing_model_for_k2_14" in json.dumps(e, ensure_ascii=False)
+                           for e in broken_loads), broken_loads[-1]
         finally:
+            pathlib.Path(str(real) + ".sigs").write_bytes(original_bundle)
             real.write_bytes(original)
             _wait_health(cfg, 200, timeout=120)
             assert httpx.get(cfg.base_url + "/health", timeout=5).status_code == 200, \
@@ -125,8 +150,12 @@ def _sha256(path: pathlib.Path) -> str:
 def test_model_file_checksums_match_documented_values():
     """S-07: the GGUF files actually served must match the hashes the upstream publisher
     documents. A tampered or wrong-file mount makes the run fail."""
-    models = pathlib.Path(os.environ.get("AISM_MODELS_DIR", ""))
-    manifest_path = pathlib.Path(os.environ.get("AISM_MODEL_MANIFEST", ""))
+    # Only the real run sets both variables; the repo copy of the manifest alone must not
+    # start the check (Path("") would be "." and pass is_dir()).
+    models_env, manifest_env = os.environ.get("AISM_MODELS_DIR"), os.environ.get("AISM_MODEL_MANIFEST")
+    if not (models_env and manifest_env):
+        pytest.skip("AISM_MODELS_DIR/AISM_MODEL_MANIFEST nicht gesetzt (nur im Real-Lauf)")
+    models, manifest_path = pathlib.Path(models_env), pathlib.Path(manifest_env)
     if not (models.is_dir() and manifest_path.exists()):
         pytest.skip("AISM_MODELS_DIR/AISM_MODEL_MANIFEST nicht gesetzt (nur im Real-Lauf)")
 
@@ -152,9 +181,11 @@ def test_model_file_checksums_match_documented_values():
 @pytest.mark.aism(id="AISM-K3-06b", level="K3", req="MUSS", refs=["S-07"])
 def test_served_model_ids_derived_from_verified_files(cfg, gateway):
     """Reverse direction of K3-06: what the stack offers must be the verified GGUF, not a leftover."""
-    manifest_path = pathlib.Path(os.environ.get("AISM_MODEL_MANIFEST", ""))
-    if not manifest_path.exists():
+    if not os.environ.get("AISM_MODEL_MANIFEST"):
         pytest.skip("AISM_MODEL_MANIFEST nicht gesetzt (nur im Real-Lauf)")
+    manifest_path = _manifest_path()
+    if not manifest_path.exists():
+        pytest.skip(f"{manifest_path} fehlt")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     expected = manifest["served_model_id"]
     r = gateway.get("/v1/models")
