@@ -1,0 +1,115 @@
+name: Real services
+
+# Optional gate: the conformance suite against REAL services (Keycloak, llama.cpp CPU, Qdrant,
+# n8n, SearXNG) instead of the in-repo mocks. See compose.real.yml and
+# conformance/reports/<date>-real/README.md.
+#
+# Not part of the pull_request gates: it downloads ~2 GB (images + two GGUF models), needs
+# ~1.5 GB RAM and a few minutes of CPU inference. Manual or nightly only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      chat_model:
+        description: "GGUF file name for S6 inference (must match conformance/real/model-manifest.json)"
+        default: qwen2.5-0.5b-instruct-q4_k_m.gguf
+        required: false
+      keep_running:
+        description: "Leave the stack running after the run (self-hosted runners only)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 3 * * 1"      # Mondays 03:17 UTC
+
+concurrency:
+  group: real-services-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  real-services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install policy signing and helper dependencies
+        run: python -m pip install "PyYAML==6.0.3" "cryptography==50.0.2" httpx
+
+      - name: Verify the model manifest matches the pinned recipe
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          m = json.loads(pathlib.Path("conformance/real/model-manifest.json").read_text())
+          want = "${{ github.event.inputs.chat_model || 'qwen2.5-0.5b-instruct-q4_k_m.gguf' }}"
+          names = [f["name"] for f in m["files"]]
+          assert want in names, f"{want} not in manifest: {names}"
+          assert all(len(f["sha256"]) == 64 for f in m["files"]), "manifest has non-sha256 hashes"
+          print("manifest ok:", names)
+          PY
+
+      - name: Download models (sha256-checked) and generate runtime secrets
+        env:
+          AISM_REAL_STATE: ${{ runner.temp }}/aism-real-state
+          AISM_CHAT_GGUF: ${{ github.event.inputs.chat_model || 'qwen2.5-0.5b-instruct-q4_k_m.gguf' }}
+        run: bash tools/real-e2e.sh up
+
+      - name: Run the conformance suite against the real services
+        env:
+          AISM_REAL_STATE: ${{ runner.temp }}/aism-real-state
+        run: bash tools/real-e2e.sh test
+
+      - name: Show the criteria table
+        if: always()
+        env:
+          AISM_REAL_STATE: ${{ runner.temp }}/aism-real-state
+        run: bash tools/real-e2e.sh report || true
+
+      - name: Collect logs
+        if: always()
+        env:
+          AISM_REAL_STATE: ${{ runner.temp }}/aism-real-state
+        run: |
+          mkdir -p conformance/reports/real/logs
+          for svc in governance-proxy orchestrator real-probe keycloak llama-server llama-embed; do
+            docker compose --env-file "$AISM_REAL_STATE/state/.env" \
+              -f docker-compose.yml -f conformance/tests/compose.conformance.yml -f compose.real.yml \
+              logs --no-color --tail 400 "$svc" > "conformance/reports/real/logs/$svc.log" 2>&1 || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-services-report
+          path: conformance/reports/real/**
+          if-no-files-found: warn
+
+      - name: Enforce the level (K3 with no skipped MUSS criteria)
+        env:
+          AISM_REAL_STATE: ${{ runner.temp }}/aism-real-state
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path("conformance/reports/real/aism-report.json")
+          if not p.exists():
+              sys.exit("no report produced")
+          r = json.loads(p.read_text())
+          print(f"achieved_level={r['achieved_level']} summary={r['summary']}")
+          must_skipped = [e["id"] for e in r["results"]
+                          if e["requirement"] == "MUSS" and e["outcome"] == "skipped"]
+          failed = [e["id"] for e in r["results"] if e["outcome"] == "failed"]
+          if failed:
+              sys.exit(f"failed criteria: {failed}")
+          if must_skipped:
+              sys.exit(f"MUSS criteria were skipped: {must_skipped}")
+          sys.exit(0 if r["achieved_level"] == "K3" else f"level {r['achieved_level']} != K3")
+          PY
+
+      - name: Tear down
+        if: always() && !inputs.keep_running
+        env:
+          AISM_REAL_STATE: ${{ runner.temp }}/aism-real-state
+        run: bash tools/real-e2e.sh destroy || true

@@ -19,3 +19,4 @@ if [ -n "${AISM_IDP_URL:-}" ]; then
   export AISM_OIDC_TOKEN="$t_ok" AISM_OIDC_NEGATIVE_TOKENS="$t_exp,$t_aud,$t_rogue,$t_iss"
 fi
 exec python3 -m pytest -q -p no:cacheprovider "$@"
+

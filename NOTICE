@@ -28,3 +28,4 @@ urchade/gliner_multi-v2.1 by Urchade Zaratiana, https://huggingface.co/urchade/g
 The model weights are not bundled. The optional Python packages (gliner, torch, transformers,
 sentencepiece, protobuf) keep their own upstream licences and are installed only when
 gateway/requirements-gliner.txt or the Docker build arg INSTALL_GLINER=1 is used.
+

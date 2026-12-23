@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import time
 
 import httpx
@@ -19,6 +20,14 @@ from aism_helpers import chat_body, find_plaintext, parse_sse
 
 pytestmark = pytest.mark.skipif(os.environ.get("AISM_LOCAL_DOWN") != "1" or not os.environ.get("AISM_CLOUD_MOCK_URL"),
                                 reason="nur im Szenario compose.cloud-fallback.yml (AISM_LOCAL_DOWN=1)")
+
+
+@pytest.fixture()
+def nonce() -> str:
+    # Digits only: the NER model (xx_ent_wiki_sm) tags random hex nonces like "aism-6f1a0e7c9c47"
+    # as PERSON in ~1 % of runs. A masked nonce makes the request "confidential" (local-only), so the
+    # fallback assertions fail for reasons unrelated to the policy. Measured: 0/5000 with digits.
+    return "aism-%012d" % secrets.randbelow(10**12)
 
 
 @pytest.fixture()
@@ -54,7 +63,7 @@ def test_cloud_fallback_only_as_policy_allows(cfg, gateway, cloud, model, synthe
     assert not any(k.startswith("x-aism-") for k in reqs[0]["headers"]), "interne X-AISM-Header an die Cloud"
     # a2) streaming via cloud
     with gateway.stream("POST", "/v1/chat/completions",
-                        json=chat_body(model, f"[{nonce}-s] Status bitte", stream=True)) as rs:
+                        json=chat_body(model, f"[{nonce}-s] Wie viele Tickets sind offen? Bitte kurz antworten.", stream=True)) as rs:
         assert rs.status_code == 200
         chunks, done, problems = parse_sse(rs.iter_lines())
     assert done and not problems and chunks, problems

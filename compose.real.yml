@@ -1,0 +1,166 @@
+# AISM conformance run against REAL services (no upstream mocks)
+# ==============================================================
+# Always layered under docker-compose.yml and conformance/tests/compose.conformance.yml:
+#
+#   docker-compose.yml                           base stack (digest-pinned images, networks)
+#   conformance/tests/compose.conformance.yml    signed test policy, audit key, WORM sink, runner
+#   compose.real.yml                             THIS FILE: every mock replaced by the real service
+#
+#   aism-mock  -> real-probe     recording pass-through proxy in front of llama.cpp / embeddings /
+#                                n8n / SearXNG (keeps the suite's observation point, real answers)
+#   mock-idp   -> keycloak       real OIDC IdP, realm "aism" imported from a rendered realm file
+#   llama-mock -> llama-server   real CPU GGUF chat model (Qwen2.5-0.5B-Instruct Q4_K_M)
+#              + llama-embed    real CPU GGUF embedding server (nomic-embed-text-v1.5 Q8_0)
+#
+# Image digests resolved 2026-12-11 with `docker buildx imagetools inspect` (commands and output
+# in conformance/reports/2026-12-11-real/README.md). Only Keycloak and the CPU llama.cpp image are
+# new; every other digest is identical to the base stack.
+#
+# Start with: tools/real-e2e.sh all
+
+name: aism
+
+services:
+
+  # ── Real IdP (replaces conformance/tests/mock_idp.py for AISM-K2-21) ──
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4.2@sha256:3617b09bb4b7510a8d8d9b9fc5707399e2d70688dbcc2f8fb013a144829be1b9
+    restart: unless-stopped
+    # backend: the gateway fetches the JWKS from here. frontend: the runner mints tokens here.
+    networks: [backend, frontend]
+    ports:
+      - "127.0.0.1:18008:8080"     # localhost only, for manual checks / host-side token minting
+    command: ["start-dev", "--import-realm", "--http-enabled=true", "--http-port=8080",
+              "--hostname-strict=false"]
+    environment:
+      # Fixed issuer: tokens must carry iss=http://keycloak:8080/realms/aism regardless of the
+      # Host header used to reach the IdP (policy spec.subjects.identitySources[].issuer).
+      KC_HOSTNAME: http://keycloak:8080
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${AISM_KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${AISM_KEYCLOAK_ADMIN_PASSWORD:?set by tools/real-e2e.sh}
+      KC_HEALTH_ENABLED: "true"
+      KC_LOG_LEVEL: warn
+    volumes:
+      # Rendered by tools/real-e2e.sh from conformance/real/keycloak/realm-aism.json.in; the test
+      # user's password is generated per run and never committed.
+      - ${AISM_KEYCLOAK_REALM_FILE:?set by tools/real-e2e.sh}:/opt/keycloak/data/import/realm-aism.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080 && echo -e 'GET /realms/aism/.well-known/openid-configuration HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q 'issuer' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # ── S6 Inference: real CPU GGUF chat model (replaces llama-mock) ──
+  llama-server:
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:9abaead7ab047ce5b15d20277e42436f0b6298323c2cd1bedf8732c7dda8226c
+    restart: unless-stopped
+    networks: [backend]              # unchanged: internal only, no published ports (AISM-K2-15)
+    volumes:
+      - ${AISM_MODELS_DIR:?set by tools/real-e2e.sh}:/models:ro
+    command: >
+      -m /models/${AISM_CHAT_GGUF:-qwen2.5-0.5b-instruct-q4_k_m.gguf}
+      --host 0.0.0.0 --port 8080
+      --ctx-size ${AISM_CHAT_CTX:-4096}
+      --threads ${AISM_CHAT_THREADS:-3}
+      --jinja
+      --no-warmup
+    deploy: !reset null                # base stack reserves an NVIDIA GPU; this run is CPU-only
+    # No container healthcheck: the pinned llama.cpp image has no curl/wget. Readiness is probed
+    # by real-probe (GET /_probe/upstreams), which tools/real-e2e.sh polls.
+
+  # ── S4 Retrieval: real embedding server (replaces llama-mock) ─────
+  llama-embed:
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:9abaead7ab047ce5b15d20277e42436f0b6298323c2cd1bedf8732c7dda8226c
+    restart: unless-stopped
+    networks: [backend]
+    volumes:
+      - ${AISM_MODELS_DIR:?set by tools/real-e2e.sh}:/models:ro
+    command: >
+      -m /models/${AISM_EMBED_GGUF:-nomic-embed-text-v1.5.Q8_0.gguf}
+      --host 0.0.0.0 --port 8080
+      --embeddings
+      --ctx-size 512
+      --threads 2
+      --no-warmup
+    deploy: !reset null
+
+  # ── Recording pass-through between S3 and the real upstreams ──────
+  # Replaces aism-mock as the observation point: records every request for the suite AND forwards
+  # it unchanged to the real service. Split ports (18081 API / 18080 capture) keep AISM-K1-05
+  # meaningful: the upstream port stays unreachable from the client network.
+  real-probe:
+    image: python:3.12-slim@sha256:02108f5d322dd89f1c9e552442c25acb0543dfdbc455693a5599624f20d9155d
+    command: ["python3", "/tools/real-probe.py", "--host", "0.0.0.0", "--port", "18081",
+              "--capture-host", "0.0.0.0", "--capture-port", "18080",
+              "--inference", "http://llama-server:8080",
+              "--embeddings", "http://llama-embed:8080",
+              "--toolgw", "http://n8n:5678",
+              "--searxng", "http://searxng:8080"]
+    restart: unless-stopped
+    networks: [backend, frontend]
+    ports:
+      - "127.0.0.1:18080:18080"      # capture read-back for host-side debugging
+    volumes:
+      - ./tools:/tools:ro
+    depends_on:
+      llama-server:
+        condition: service_started
+      llama-embed:
+        condition: service_started
+
+  # ── S3: point the orchestrator at the real upstreams (via the probe) ──
+  orchestrator:
+    environment:
+      INFERENCE_LOCAL_URL: http://real-probe:18081/v1
+      EMBEDDINGS_URL: http://real-probe:18081/v1
+      TOOL_GATEWAY_URL: http://real-probe:18081
+      SEARXNG_URL: http://real-probe:18081
+      UPSTREAM_TIMEOUT_SECONDS: "180"     # CPU inference is slower than a mock
+    depends_on: !override
+      real-probe:
+        condition: service_started
+      qdrant:
+        condition: service_started
+
+  # ── Test runner: real IdP, real model files, writable policy dir ──
+  aism-runner:
+    environment:
+      AISM_MOCK_URL: http://real-probe:18080
+      # AISM-K2-21 mints its tokens from the real IdP (conformance/real/test_real_services.py)
+      AISM_IDP_URL: http://keycloak:8080/realms/aism
+      AISM_KEYCLOAK_TOKEN_URL: http://keycloak:8080/realms/aism/protocol/openid-connect/token
+      AISM_KEYCLOAK_OIDC_USER: ${AISM_KEYCLOAK_OIDC_USER:-oidc-user}
+      AISM_KEYCLOAK_OIDC_PASSWORD: ${AISM_KEYCLOAK_OIDC_PASSWORD:?set by tools/real-e2e.sh}
+      AISM_KEYCLOAK_CLIENT: ${AISM_KEYCLOAK_CLIENT:-aism-gateway-test}
+      AISM_KEYCLOAK_CLIENT_WRONG_AUD: ${AISM_KEYCLOAK_CLIENT_WRONG_AUD:-aism-no-audience}
+      AISM_KEYCLOAK_CLIENT_SHORT: ${AISM_KEYCLOAK_CLIENT_SHORT:-aism-short-lived}
+      AISM_KEYCLOAK_ISSUER: http://keycloak:8080/realms/aism
+      # The state tree is the same host directory the gateway mounts at /etc/aism/policy and
+      # /etc/aism/trust, so AISM-K3-08 / AISM-K2-14 really swap the live policy.
+      AISM_POLICY_FILE: ${AISM_STATE_DIR:?}/policy/policy.yaml
+      AISM_ALLOWED_SIGNERS: ${AISM_STATE_DIR:?}/trust/allowed_signers
+      AISM_KEYRING: ${AISM_STATE_DIR:?}/trust/keyring.yaml
+      AISM_SIGNING_KEYS: ${AISM_STATE_DIR:?}/keys/manifest
+      AISM_REAL_POLICY_DIR: ${AISM_STATE_DIR:?}/policy
+      # AISM-K3-06: model files of the running stack vs. upstream-published hashes
+      AISM_MODELS_DIR: /models
+      AISM_MODEL_MANIFEST: /real/model-manifest.json
+    volumes:
+      - ${AISM_STATE_DIR:?set by tools/real-e2e.sh}:/state:rw
+      - ${AISM_REAL_DIR:?set by tools/real-e2e.sh}:/real:ro
+      - ${AISM_MODELS_DIR:?set by tools/real-e2e.sh}:/models:ro
+    depends_on:
+      real-probe:
+        condition: service_started
+
+  # ── Real UI, started explicitly by tools/real-e2e.sh (profile "ui") ──
+  open-webui:
+    profiles: [ui]
+    depends_on: !override
+      governance-proxy:
+        condition: service_started
+
+  # ── Real vector store ────────────────────────────────────────────
+  qdrant:
+    restart: unless-stopped
