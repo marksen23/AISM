@@ -157,7 +157,7 @@ Ein Cloud-Fallback erfolgt nur, wenn **alle** folgenden Bedingungen erfüllt sin
 | Feld | Bedeutung |
 |---|---|
 | `id` | Funktionsname, identisch mit `tools[].function.name` im Chat-Completions-Request |
-| `gateway` / `target` | `n8n-webhook` + Webhook-Pfad oder `mcp` + MCP-Server-ID |
+| `gateway` / `target` | `n8n-webhook` + Webhook-Pfad, `mcp` + MCP-Server-ID oder `client` + Client-ID (`identitySources[].client`). Bei `client` führt der aufrufende Client das Tool aus: S3 bietet es dem Modell an und gibt dessen `tool_calls` unausgeführt in einer Runde zurück; S2 lässt einen Aufruf nur durch, wenn er erlaubt ist, `argumentsSchema` erfüllt, `rateLimit` einhält und keinen in diesem Request vergebenen Platzhalter enthält (`tool.call.proposed` bzw. `tool.call.denied` mit `placeholder_in_args`, `arguments_schema_violation`, `rate_limited`). Die Ausführung selbst und `requireConfirmation` liegen beim Client und sind für AISM eine Annahme, keine Kontrolle. |
 | `access` | `read` oder `write` |
 | `parameterized` | immer `true`: Argumente werden gebunden (z. B. SQL-Parameter `$1`), nie in Code oder Abfragetext interpoliert |
 | `argumentsSchema` | JSON Schema der Argumente; MUSS `type: object` und `additionalProperties: false` haben |

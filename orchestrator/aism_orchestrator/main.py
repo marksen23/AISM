@@ -176,7 +176,7 @@ WEB_TOOL_SCHEMA = {"type": "object", "properties": {"query": {"type": "string", 
 def tool_specs(pol: dict, allowed: list[str], web: bool = False) -> list[dict]:
     out = [{"type": "function", "function": {"name": t["id"], "description": t.get("description", ""),
                                              "parameters": t["argumentsSchema"]}}
-           for t in pol["spec"]["tools"]["definitions"] if t["id"] in allowed]
+           for t in pol["spec"]["tools"]["definitions"] if t["id"] in allowed and t.get("gateway") != "client"]
     if web and SEARXNG:
         out.append({"type": "function", "function": {
             "name": WEB_TOOL, "description": "Websuche (SearXNG). Keine personenbezogenen Daten in die Anfrage.",
@@ -228,6 +228,8 @@ async def run_tool(ctx: Ctx, pol: dict, tc: dict, rnd: int) -> str:
         return await web_search(ctx, pol, args["query"], base)
     if tdef is None or name not in ctx.tools:
         return await deny("tool_not_permitted")
+    if tdef.get("gateway") == "client":
+        return await deny("client_executed_tool")      # S3 never runs a tool the client executes
     try:
         args = json.loads(raw_args)
         jsonschema.Draft202012Validator(tdef["argumentsSchema"]).validate(args)
@@ -401,9 +403,18 @@ async def chat(request: Request):
     ctx = Ctx(request)
     body = await request.json()
     stream = bool(body.get("stream"))
-    body.pop("tools", None)            # client-defined tools are not executed by the stub
-    body.pop("tool_choice", None)
+    offered = body.pop("tools", None) or []
+    tool_choice = body.pop("tool_choice", None)
     body["messages"] = await rag(ctx, pol, body["messages"])
+    # Tools with gateway "client" are executed by the caller: offer them to the model and return its
+    # tool_calls unexecuted, in one round. The gateway checks each proposed call (toolcalls.py).
+    # Any other client-defined tool is dropped; S3 runs only the tools it knows from the policy.
+    client_ids = {t["id"] for t in pol["spec"]["tools"]["definitions"]
+                  if t.get("gateway") == "client" and t["id"] in ctx.tools}
+    client_tools = [t for t in offered if (t.get("function") or {}).get("name") in client_ids]
+    if client_tools:
+        b = {**body, "tools": client_tools, **({"tool_choice": tool_choice} if tool_choice else {})}
+        return await _passthrough(ctx, b, stream)
     tools = tool_specs(pol, ctx.tools, ctx.web)
     max_rounds = pol["spec"]["defaults"].get("maxToolRounds", 5)
 
@@ -489,6 +500,31 @@ async def chat(request: Request):
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+async def _passthrough(ctx: Ctx, body: dict, stream: bool):
+    """One inference round, answer returned as is (client-executed tools)."""
+    try:
+        resp = await infer(ctx, body, stream=stream)
+    except httpx.TransportError:
+        return err(502, "upstream_unavailable", "Inferenz nicht erreichbar")
+    if not stream or resp.status_code != 200:
+        raw = await resp.aread()
+        await resp.aclose()
+        try:
+            return JSONResponse(json.loads(raw), status_code=resp.status_code)
+        except json.JSONDecodeError:
+            return err(502, "upstream_unavailable", "Ungültige Upstream-Antwort")
+
+    async def relay():
+        try:
+            async for line in resp.aiter_lines():
+                if line.startswith("data:"):
+                    yield line + "\n\n"
+        finally:
+            await resp.aclose()
+
+    return StreamingResponse(relay(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 # ── confirmations (S-03): called by the gateway only ──────────────────

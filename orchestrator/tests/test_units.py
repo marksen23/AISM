@@ -1,7 +1,9 @@
 """Unit tests for the orchestrator stub (run: python -m pytest orchestrator/tests)."""
+import json
 import pathlib
 import sys
 
+import httpx
 from fastapi.testclient import TestClient
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -102,3 +104,73 @@ def test_health_without_policy(monkeypatch):
     with TestClient(orch.app) as client:
         body = client.get("/health").json()
     assert body["status"] == "unavailable"
+
+
+CODE_ASSIST = ROOT / "policy" / "policy.code-assist.example.yaml"
+
+
+def _use_code_assist_policy():
+    _reset_policy()
+    orch.POLICY_PATH = str(CODE_ASSIST)
+
+
+def test_client_executed_tools_are_never_offered_as_server_tools():
+    _use_code_assist_policy()
+    pol = orch.load_policy()
+    assert orch.tool_specs(pol, ["read_file", "write_file", "edit_file"]) == []
+
+
+def test_client_tool_calls_come_back_unexecuted_in_one_round(monkeypatch):
+    """code-assist runs read_file itself; S3 must pass the model's call through, not run a loop."""
+    _use_code_assist_policy()
+    monkeypatch.setattr(orch, "INTERNAL_TOKEN", "t")
+    seen = []
+    answer = {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "read_file", "arguments": "{\"path\": \"a.py\"}"}}]}}]}
+
+    async def fake_infer(ctx, body, stream):
+        seen.append(body)
+        return httpx.Response(200, json=answer)
+
+    async def no_tool(*a, **k):
+        raise AssertionError("S3 must not execute a client tool")
+
+    monkeypatch.setattr(orch, "infer", fake_infer)
+    monkeypatch.setattr(orch, "run_tool", no_tool)
+    tools = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
+             for n in ("read_file", "rm_rf")]
+    with TestClient(orch.app) as client:
+        r = client.post("/v1/chat/completions", headers={
+            "x-aism-internal-token": "t", "x-aism-allowed-tools": "read_file",
+            "x-aism-route": "cloud:openrouter"}, json={
+            "model": "deepseek/deepseek-v4-flash", "messages": [{"role": "user", "content": "lies a.py"}],
+            "tools": tools})
+    assert r.status_code == 200 and r.json() == answer
+    assert len(seen) == 1
+    assert [t["function"]["name"] for t in seen[0]["tools"]] == ["read_file"]   # rm_rf is not in the policy
+
+
+def test_run_tool_refuses_a_client_executed_tool():
+    _use_code_assist_policy()
+    pol = orch.load_policy()
+
+    class Ctx:
+        tools = ["read_file"]
+        request_id, traceparent = "r", None
+
+    audited = []
+
+    async def fake_audit(ctx, event, **fields):
+        audited.append((event, fields.get("reason")))
+
+    import asyncio
+    old = orch.gw_audit
+    orch.gw_audit = fake_audit
+    try:
+        out = asyncio.run(orch.run_tool(Ctx(), pol, {"id": "c", "function": {
+            "name": "read_file", "arguments": "{\"path\": \"a\"}"}}, 1))
+    finally:
+        orch.gw_audit = old
+    assert json.loads(out) == {"error": "client_executed_tool"}
+    assert audited == [("tool.call.denied", "client_executed_tool")]
