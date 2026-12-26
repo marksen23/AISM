@@ -30,6 +30,7 @@ from . import trace as tracectx
 from .audit import AuditLog, AuditUnavailable, config_from_policy, sha256_json
 from .auth import AuthError, Subject, authenticate, resolve_secret
 from .pii import DetectorUnavailable, Masker, StreamDemasker, Vault, build_detectors, demask
+from .toolcalls import RateLimiter, assemble_stream_calls, check_tool_call
 from . import keyring as trust
 from .policy import (Policy, PolicyError, SignatureConfig, allowed_collections, allowed_tools, data_class,
                      load_policy, match_route, web_search_allowed)
@@ -411,15 +412,27 @@ def _ctx_headers(ctx: ReqCtx, traceparent: str, collections: list[str], web: boo
     }
 
 
-def _filter_tool_calls(tcs, allowed: list[str], ctx: ReqCtx):
+CLIENT_TOOL_RATE = RateLimiter()
+
+
+def _filter_tool_calls(tcs, allowed: list[str], ctx: ReqCtx, stage: str = "gateway_response"):
+    """Keeps only the proposed tool calls that may reach the client (see toolcalls.py)."""
+    defs = {t["id"]: t for t in S.policy.spec["tools"]["definitions"]}
+    base = dict(request_id=ctx.request_id, trace_id=ctx.trace_id, subject=ctx.subject.id)
     kept = []
     for tc in tcs or []:
         name = (tc.get("function") or {}).get("name")
-        if name in allowed:
-            kept.append(tc)
-        else:
-            audit("tool.call.denied", request_id=ctx.request_id, trace_id=ctx.trace_id, subject=ctx.subject.id,
-                  tool=name, reason="tool_not_permitted", stage="gateway_response")
+        ok, reason = check_tool_call(tc, allowed, defs, set(ctx.vault.by_placeholder))
+        if not ok:
+            audit("tool.call.denied", **base, tool=name, reason=reason, stage=stage)
+            continue
+        if (defs.get(name) or {}).get("gateway") == "client":
+            if not CLIENT_TOOL_RATE.allow(defs[name], ctx.subject.id):
+                audit("tool.call.denied", **base, tool=name, reason="rate_limited", stage=stage)
+                continue
+            audit("tool.call.proposed", **base, tool=name, execution="client", stage=stage,
+                  args_sha256=sha256_json((tc.get("function") or {}).get("arguments") or ""))
+        kept.append(tc)
     return kept
 
 
@@ -443,6 +456,8 @@ async def chat(request: Request):
     requested = body.get("model") or "aism-default"
     models_local = [m for p in pol.providers() if p["type"] == "local" for m in p["models"]]
     if requested == "aism-default":
+        if not models_local:
+            return err(400, "model_required", "Kein lokales Modell konfiguriert; das Modell muss benannt werden")
         requested = models_local[0]
     provider = pol.provider_for_model(requested)
     if provider is None:
@@ -551,7 +566,7 @@ async def chat(request: Request):
 
 async def _stream(resp: httpx.Response, ctx: ReqCtx, base: dict):
     demaskers: dict[int, StreamDemasker] = {}
-    tc_allowed: dict[tuple[int, int], bool] = {}
+    tc_parts: dict[int, list[dict]] = {}
     completed = False
     last_meta: dict = {}
 
@@ -589,24 +604,18 @@ async def _stream(resp: httpx.Response, ctx: ReqCtx, base: dict):
                     delta["content"] = dm(i).feed(delta["content"])
                 if ch.get("finish_reason") and i in demaskers:
                     delta["content"] = (delta.get("content") or "") + demaskers[i].flush()
+                # Arguments arrive in fragments; a call is only checkable when complete, so tool-call
+                # deltas are held back and released in one delta with the choice's finish_reason.
                 if delta.get("tool_calls"):
-                    kept = []
-                    for tc in delta["tool_calls"]:
-                        key = (i, tc.get("index", 0))
-                        name = (tc.get("function") or {}).get("name")
-                        if key not in tc_allowed and name is not None:
-                            tc_allowed[key] = name in ctx.tools
-                            if not tc_allowed[key]:
-                                audit("tool.call.denied", **base, tool=name, reason="tool_not_permitted",
-                                      stage="gateway_stream")
-                        if tc_allowed.get(key):
-                            kept.append(tc)
+                    tc_parts.setdefault(i, []).extend(delta.pop("tool_calls"))
+                if ch.get("finish_reason") and i in tc_parts:
+                    kept = _filter_tool_calls(assemble_stream_calls(tc_parts.pop(i)), ctx.tools, ctx,
+                                              stage="gateway_stream")
                     if kept:
                         delta["tool_calls"] = kept
-                    else:
-                        delta.pop("tool_calls")
-                        if ch.get("finish_reason") == "tool_calls":
-                            ch["finish_reason"] = "stop"
+                    elif ch.get("finish_reason") == "tool_calls":
+                        ch["finish_reason"] = "stop"
+                ch["delta"] = delta
             yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
         if not completed:
             # upstream ended without [DONE]: flush and terminate cleanly

@@ -20,7 +20,8 @@ policy() {
   python3 tools/validate_policy.py \
     policy/policy.example.yaml \
     conformance/tests/testdata/policy.conformance.yaml \
-    conformance/tests/testdata/policy.conformance-cloud.yaml
+    conformance/tests/testdata/policy.conformance-cloud.yaml \
+    policy/policy.code-assist.example.yaml
 }
 
 signature() {

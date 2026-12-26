@@ -146,7 +146,10 @@ def _semantic_checks(p: dict) -> list[str]:
             errs.append(f"Regeln {prio_seen[rule['priority']]} und {rule['id']} haben dieselbe Priorität")
         prio_seen[rule["priority"]] = rule["id"]
 
+    clients = {src.get("client") or src["id"] for src in spec["subjects"]["identitySources"]}
     for t in spec["tools"]["definitions"]:
+        if t["gateway"] == "client" and t["target"] not in clients:
+            errs.append(f"Tool {t['id']}: gateway client, aber {t['target']} ist kein Client einer Identitätsquelle")
         for r in t["allow"]["roles"]:
             if r not in roles:
                 errs.append(f"Tool {t['id']}: unbekannte Rolle {r}")

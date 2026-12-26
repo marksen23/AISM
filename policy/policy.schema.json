@@ -397,8 +397,8 @@
             "properties": {
               "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$", "description": "Muss dem Funktionsnamen im tools-Array entsprechen" },
               "description": { "type": "string" },
-              "gateway": { "enum": ["n8n-webhook", "mcp"] },
-              "target": { "type": "string", "minLength": 1, "description": "n8n-Webhook-Pfad oder MCP-Server-ID" },
+              "gateway": { "enum": ["n8n-webhook", "mcp", "client"], "description": "Ausführungskanal. client: der aufrufende Client führt das Tool aus; S3 reicht nur die Tool-Calls zurück, S2 prüft sie (Allowlist, argumentsSchema, keine Platzhalter)" },
+              "target": { "type": "string", "minLength": 1, "description": "n8n-Webhook-Pfad, MCP-Server-ID oder bei gateway client die Client-ID (identitySources[].client)" },
               "access": { "enum": ["read", "write"] },
               "parameterized": { "type": "boolean", "const": true, "default": true, "description": "Argumente werden gebunden, nie in Code/SQL interpoliert" },
               "argumentsSchema": {
@@ -528,7 +528,7 @@
               "egress.cloud", "egress.websearch", "rag.query", "tool.call.allowed",
               "tool.call.denied", "tool.result", "stream.completed", "stream.aborted",
               "policy.loaded", "policy.load_failed",
-              "tool.call.pending", "tool.call.confirmed", "tool.call.rejected"
+              "tool.call.pending", "tool.call.confirmed", "tool.call.rejected", "tool.call.proposed"
             ]
           }
         },
