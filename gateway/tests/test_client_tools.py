@@ -209,3 +209,30 @@ def test_when_every_call_is_refused_the_stream_ends_as_a_normal_answer(monkeypat
     assert not any(ch["delta"].get("tool_calls") for p in payloads for ch in p["choices"])
     assert payloads[-1]["choices"][0]["finish_reason"] == "stop"
     assert [e for e in events if e[0].startswith("tool.")] == [("tool.call.denied", "tool_not_permitted", "rm_rf")]
+
+
+@pytest.fixture(scope="module")
+def masker(pol):
+    from aism_gateway import main as gw
+    from aism_gateway.pii import Masker
+
+    dets, errs = build_detectors(pol.spec, str(CODE_ASSIST.parent))
+    assert not errs
+    return Masker(dets, gw._entity_rank(pol))
+
+
+def test_the_egress_recheck_probes_tool_results_as_tool_results(masker):
+    """Found in the code-assist end-to-end run (28.12.2026): masking was right, the re-check ran
+    NER over the tool result, took "Ansprechpartner" for a person and refused the egress."""
+    from aism_gateway.main import egress_probe
+
+    tool = {"role": "tool", "tool_call_id": "a", "content": "Protokoll.\nAnsprechpartner: <EMAIL_1>\n"}
+    assert dict(egress_probe(masker, [tool]).counts) == {}
+    assert "PERSON" in egress_probe(masker, [{**tool, "role": "user"}]).counts   # as prompt it fires
+
+
+def test_the_egress_recheck_still_finds_what_applies_to_tool_results(masker):
+    from aism_gateway.main import egress_probe
+
+    tool = {"role": "tool", "tool_call_id": "a", "content": "Kontakt: kontakt@beispiel.de"}
+    assert dict(egress_probe(masker, [tool]).counts) == {"EMAIL": 1}

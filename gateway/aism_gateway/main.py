@@ -468,7 +468,7 @@ async def chat(request: Request):
     masked_msgs = []
     try:
         for m in msgs:
-            ctxname = "tool_result" if m.get("role") == "tool" else "prompt"
+            ctxname = message_context(m)
             nm = dict(m)
             if "content" in m and m["content"] is not None:
                 nm["content"], f = mask_content(m["content"], vault, ctxname)
@@ -802,6 +802,25 @@ async def internal_audit(request: Request):
     return {"ok": True}
 
 
+def message_context(m: dict) -> str:
+    """Detector context of one chat message: tool output is tool_result, everything else prompt."""
+    return "tool_result" if m.get("role") == "tool" else "prompt"
+
+
+def egress_probe(masker, messages: list[dict]) -> Vault:
+    """PEP-9 re-check of an outgoing payload, with the same context per message as the masking.
+
+    Probing every message as prompt ran the prompt-only detectors (NER, gazetteer) over tool
+    results; on code-assist that took "Ansprechpartner" in a file for a person and refused
+    the egress of a request whose masking had been correct.
+    """
+    probe = Vault()
+    for m in messages:
+        if isinstance(m.get("content"), str):
+            masker.mask(m["content"], probe, message_context(m))
+    return probe
+
+
 @internal.post("/internal/egress/v1/chat/completions")
 async def internal_egress(request: Request):
     if (g := _internal_guard(request)) is not None:
@@ -821,11 +840,8 @@ async def internal_egress(request: Request):
           and provider is not None and provider["id"] in route.get("cloudProviders", [])
           and (reason == "explicit" or reason in route.get("fallbackOn", [])))
     # PEP-9: re-check that the outgoing payload contains no detectable PII
-    probe = Vault()
     try:
-        for m in body.get("messages") or []:
-            if isinstance(m.get("content"), str):
-                S.masker.mask(m["content"], probe, "prompt")
+        probe = egress_probe(S.masker, body.get("messages") or [])
     except DetectorUnavailable:
         log.exception("pii detector failed")
         audit("request.denied", **base, reason="pii_detector_unavailable", detail="egress")
